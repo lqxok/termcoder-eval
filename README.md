@@ -84,3 +84,13 @@ uv run python -m cabbagecode.evals --suite polyglot `
 ```powershell
 uv run pytest -q
 ```
+
+## 评测分析（fork 新增）
+
+在原有评测基础上，本 fork 增加了：
+
+- **失败轨迹分类**：`python -m cabbagecode.eval_analysis --results runs/a.jsonl --traj runs/`，把每道失败题归入主因（污染、超时、Agent 报错、原地打转、先改后读、没跑测试、语法被拦、解法错误），便于判断该改工具还是改提示词。
+- **置信区间**：通过率附 Wilson 95% 区间；`--aggregate` 输出新增 `pass_rate_ci95`。34 题的样本很小，提升必须超出区间才算数。
+- **越界审计**：评测污染审计新增对 `../` 与 `~/` 路径的检测（绝对路径不查，因为 Windows 上工作区本身就在用户目录下）。
+
+新增测试见 `tests/test_eval_analysis.py`。上游项目：https://github.com/4sa1ary9/CabbageCode

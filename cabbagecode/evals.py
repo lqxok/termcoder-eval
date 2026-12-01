@@ -25,6 +25,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cabbagecode.eval_analysis import wilson_interval
+
 EDIT_TOOLS = {"EditFile", "WriteFile"}
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read", "cache_creation")
 COUNT_KEYS = ("turns", "tool_calls", "tool_errors", "edit_calls", "edit_errors", "edit_fuzzy", "edit_guarded", *TOKEN_KEYS)
@@ -35,6 +37,8 @@ PRICE_ALIASES = {"input": "input_tokens", "output": "output_tokens"}
 _NET = re.compile(r"\b(curl|wget)\b|urllib|requests\.(get|post)|https?://|git\s+clone|pip\s+(install|download)", re.I)
 _LEAK = re.compile(r"exercism|problem-specifications|canonical-data|polyglot|\.bench\b"
                    r"|\bfind\s+(/|~|/c/Users/[^/\s\"']+)(?=[\s\"']|$)", re.I)
+# 越出工作区：父目录引用、家目录。绝对路径不查：Windows 上工作区本身就在用户目录下。
+_ESCAPE = re.compile(r"(?<![\w.])\.\.[/\\]|(?<![\w])~[/\\]", re.I)
 _AUDIT_KEYS = ("command", "file_path", "pattern", "path", "url")
 
 # 以下两段提示词取自 Aider 的 benchmark/prompts.py（Apache-2.0），保持原文以便和 Aider 榜单对照。
@@ -109,7 +113,7 @@ def parse_stream(lines) -> dict:
         if kind == "tool_use":
             args = ev.get("args") or {}
             text = " ".join(str(args[k]) for k in _AUDIT_KEYS if isinstance(args.get(k), str))
-            if _NET.search(text) or _LEAK.search(text):
+            if _NET.search(text) or _LEAK.search(text) or _ESCAPE.search(text):
                 stats["suspicious"].append(f"{ev.get('tool_name')}: {text[:160]}")
         elif kind == "tool_result":
             is_edit = ev.get("tool_name") in EDIT_TOOLS
@@ -270,6 +274,8 @@ def aggregate(runs: list[list[dict]], prices: dict[str, float] | None = None) ->
         "pass_at_1_mean": mean("clean_pass_at_1"),
         "pass_rate_per_run": [s["clean_pass_rate"] for s in per_run],
         "pass_at_1_per_run": [s["clean_pass_at_1"] for s in per_run],
+        # 所有轮次、所有题的干净通过次数 / 总尝试数，附 Wilson 95% 区间，判断提升是否超出噪声
+        "pass_rate_ci95": wilson_interval(sum(ok(r) for rs in complete.values() for r in rs), n * k),
         f"pass^{k}": frac(lambda rs: all(ok(r) for r in rs)),
         f"pass_at_1^{k}": frac(lambda rs: all(ok(r, first=True) for r in rs)),
         "solved_in_any_run": frac(lambda rs: any(ok(r) for r in rs)),
