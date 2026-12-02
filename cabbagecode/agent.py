@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 import uuid
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -11,8 +12,8 @@ from typing import Any, AsyncIterator, Callable
 
 from pydantic import ValidationError
 
-from cabbagecode.budget import BudgetDecision, BudgetGuard
-from cabbagecode.client import LLMClient
+from cabbagecode.budget import BudgetGuard, BudgetLimitReached
+from cabbagecode.client import BudgetedClient, LLMClient
 from cabbagecode.context import (
     CompactBoundary,
     CompactCircuitBreaker,
@@ -334,6 +335,12 @@ class Agent:
         loop_detector: LoopDetector | None = None,
         budget_guard: BudgetGuard | None = None,
     ) -> None:
+        if isinstance(client, BudgetedClient):
+            if budget_guard is not None and budget_guard is not client.budget:
+                raise ValueError("A model client cannot use two run budgets")
+            budget_guard = client.budget
+        elif budget_guard is not None:
+            client = BudgetedClient(client, budget_guard)
         self.client = client
         self.registry = registry
         self.protocol = protocol
@@ -479,7 +486,33 @@ class Agent:
             for n in self.hook_engine.drain_notifications()
         ]
 
+    def _usage_event(self) -> UsageEvent:
+        if self.budget_guard is not None:
+            return UsageEvent(**self.budget_guard.usage)
+        return UsageEvent(
+            self.total_input_tokens, self.total_output_tokens,
+            self.total_cache_read, self.total_cache_creation,
+        )
+
     async def run(self, conversation: ConversationManager) -> AsyncIterator[AgentEvent]:
+        try:
+            async with aclosing(self._run(conversation)) as events:
+                async for event in events:
+                    yield event
+        except BudgetLimitReached as exc:
+            decision = exc.decision
+            yield self._usage_event()
+            yield BudgetExceeded(
+                kind=decision.kind,
+                limit=decision.limit,
+                actual=decision.actual,
+                total_tokens=decision.total_tokens,
+                estimated_cost=decision.estimated_cost,
+                message=decision.message,
+            )
+            yield ErrorEvent(message=decision.message)
+
+    async def _run(self, conversation: ConversationManager) -> AsyncIterator[AgentEvent]:
         self._current_conversation = conversation
         self.loop_detector.reset()
         env_context = build_environment_context(
@@ -503,6 +536,8 @@ class Agent:
         while True:
             iteration += 1
 
+            if self.budget_guard is not None:
+                self.budget_guard.check_available()
             if self.max_iterations > 0 and iteration > self.max_iterations:
                 yield ErrorEvent(
                     message=f"Agent reached maximum iterations ({self.max_iterations})"
@@ -645,7 +680,9 @@ class Agent:
                         if tool and self.permission_checker:
                             decision = self.permission_checker.check(tool, tc.arguments)
                             needs_ask = decision.effect == "ask"
-                        if needs_ask:
+                        # A budgeted response needs its usage before any of its
+                        # tools can run, including tools that spawn model calls.
+                        if needs_ask or self.budget_guard is not None:
                             deferred_tool_calls.append(tc)
                         else:
                             executor.submit(self._execute_single_tool_direct(tc))
@@ -665,20 +702,8 @@ class Agent:
             self.total_output_tokens += response.output_tokens
             self.total_cache_read += response.cache_read
             self.total_cache_creation += response.cache_creation
-            yield UsageEvent(
-                input_tokens=self.total_input_tokens,
-                output_tokens=self.total_output_tokens,
-                cache_read=self.total_cache_read,
-                cache_creation=self.total_cache_creation,
-            )
-            budget_decision: BudgetDecision | None = None
-            if self.budget_guard is not None:
-                budget_decision = self.budget_guard.check(
-                    self.total_input_tokens,
-                    self.total_output_tokens,
-                    self.total_cache_read,
-                    self.total_cache_creation,
-                )
+            yield self._usage_event()
+            budget_decision = self.budget_guard.decision if self.budget_guard else None
 
             conv_thinking = [
                 ConvThinkingBlock(thinking=tb.thinking, signature=tb.signature)
@@ -723,16 +748,7 @@ class Agent:
                 )
                 if budget_decision is not None:
                     yield TurnComplete(turn=iteration)
-                    yield BudgetExceeded(
-                        kind=budget_decision.kind,
-                        limit=budget_decision.limit,
-                        actual=budget_decision.actual,
-                        total_tokens=budget_decision.total_tokens,
-                        estimated_cost=budget_decision.estimated_cost,
-                        message=budget_decision.message,
-                    )
-                    yield ErrorEvent(message=budget_decision.message)
-                    break
+                    raise BudgetLimitReached(budget_decision)
                 self._loop_count += 1
                 if (
                     self._loop_count % MEMORY_EXTRACTION_INTERVAL == 0
@@ -850,11 +866,15 @@ class Agent:
                 result: ToolResult | None = None
                 elapsed = 0.0
 
-                async for item in self._execute_tool(tc):
-                    if isinstance(item, PermissionRequest):
-                        yield item
-                    else:
-                        result, elapsed = item
+                exhausted = self.budget_guard.decision if self.budget_guard else None
+                if exhausted is not None:
+                    result = ToolResult(output=f"Skipped: {exhausted.message}", is_error=True)
+                else:
+                    async for item in self._execute_tool(tc):
+                        if isinstance(item, PermissionRequest):
+                            yield item
+                        else:
+                            result, elapsed = item
 
                 if result is None:
                     result = ToolResult(output="Error: no result from tool", is_error=True)
@@ -877,7 +897,7 @@ class Agent:
                     is_error=result.is_error,
                     elapsed=elapsed,
                 )
-                guard_decision = self.loop_detector.observe_tool_result(
+                guard_decision = None if exhausted is not None else self.loop_detector.observe_tool_result(
                     tc.tool_name, tc.arguments, is_error=result.is_error
                 )
                 if guard_decision is not None:
@@ -915,18 +935,10 @@ class Agent:
                         pass
                     self._memory_recall_consumed = True
 
+            budget_decision = self.budget_guard.decision if self.budget_guard else None
             if budget_decision is not None:
                 yield TurnComplete(turn=iteration)
-                yield BudgetExceeded(
-                    kind=budget_decision.kind,
-                    limit=budget_decision.limit,
-                    actual=budget_decision.actual,
-                    total_tokens=budget_decision.total_tokens,
-                    estimated_cost=budget_decision.estimated_cost,
-                    message=budget_decision.message,
-                )
-                yield ErrorEvent(message=budget_decision.message)
-                break
+                raise BudgetLimitReached(budget_decision)
 
             if loop_break_message:
                 yield TurnComplete(turn=iteration)
@@ -1199,12 +1211,12 @@ class Agent:
         self, task: str, conversation: ConversationManager | None = None,
         event_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> str:
+        env_context = build_environment_context(
+            self.work_dir, self.active_skills, self._skill_catalog, self._agent_catalog
+        )
         if conversation is None:
             conversation = ConversationManager()
 
-            env_context = build_environment_context(
-                self.work_dir, self.active_skills, self._skill_catalog, self._agent_catalog
-            )
             conversation.inject_environment(env_context)
 
             if self.instructions_content:
@@ -1236,6 +1248,8 @@ class Agent:
         iteration = 0
         while True:
             iteration += 1
+            if self.budget_guard is not None:
+                self.budget_guard.check_available()
             if self.max_iterations > 0 and iteration > self.max_iterations:
                 break
             if self.hook_engine:
@@ -1290,6 +1304,8 @@ class Agent:
             response = collector.response
             self.total_input_tokens += response.input_tokens
             self.total_output_tokens += response.output_tokens
+            self.total_cache_read += response.cache_read
+            self.total_cache_creation += response.cache_creation
 
             if event_callback:
                 event_callback({
@@ -1316,6 +1332,8 @@ class Agent:
 
             if not response.tool_calls:
                 conversation.add_assistant_message(response.text)
+                if self.budget_guard is not None:
+                    self.budget_guard.check_available()
                 if self.file_history is not None:
                     summary = response.text[:60] + "..." if len(response.text) > 60 else response.text
                     self.file_history.make_snapshot(len(conversation.history), summary)
@@ -1355,7 +1373,13 @@ class Agent:
                         "toolName": tc.tool_name,
                         "args": tc.arguments,
                     })
-                result = await self._execute_tool_noninteractive(tc)
+                exhausted = self.budget_guard.decision if self.budget_guard else None
+                if exhausted is not None:
+                    result = ToolResult(output=f"Skipped: {exhausted.message}", is_error=True)
+                else:
+                    if self.budget_guard is not None:
+                        self.budget_guard.check_available()
+                    result = await self._execute_tool_noninteractive(tc)
                 content = self._maybe_persist_or_truncate(
                     tc.tool_id, result.output, exempt_ids
                 )
@@ -1373,6 +1397,8 @@ class Agent:
             apply_tool_result_budget(tool_results, self.session_dir, exempt_ids)
             conversation.add_tool_results_message(tool_results)
 
+            if self.budget_guard is not None:
+                self.budget_guard.check_available()
             if self.hook_engine:
                 ctx = self._build_hook_context("turn_end")
                 await self.hook_engine.run_hooks("turn_end", ctx)

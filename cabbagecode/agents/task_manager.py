@@ -193,6 +193,12 @@ class TaskManager:
             return True
         return False
 
+    async def cancel_pending(self) -> None:
+        tasks = list(self._async_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     def poll_completed(self) -> list[BackgroundTask]:
         completed: list[BackgroundTask] = []
         while not self._notify_queue.empty():

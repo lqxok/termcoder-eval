@@ -51,6 +51,8 @@ uv run cabbagecode -p "完成任务" --max-cost 0.50 --price "input=3,output=15,
 
 `-p` 是无交互模式：输出 NDJSON 事件流，撞到 `--max-turns`、Loop Guard 熔断或普通错误时退出码为 1；触发 `--max-tokens` / `--max-cost` 时输出 `budget_exceeded` 事件并以退出码 2 结束。`--max-cost` 必须同时通过配置中的 `budget.prices` 或命令行 `--price` 提供实际模型价格。CLI 的预算值覆盖配置。需要放开写文件或执行命令时，显式加 `--mode acceptEdits` 或 `--mode bypassPermissions`。
 
+启用预算后，主 Agent、前后台子 Agent、进程内队友和上下文压缩共用一份用量统计。NDJSON 的 `usage` 和最终 `result.usage` 都报告全局累计值。模型请求逐个发送，工具在当前响应返回 usage 后执行。触线后停止发出新请求，最后一个已发送的请求仍可能让实际用量超过阈值。费用按服务商返回的 usage 和配置中的单价估算。混用不同模型时，这份单价会用于所有模型，可按各类 Token 的最高单价设置保守预算。
+
 Loop Guard 首次命中会在 `stream-json` 中记录 `loop_guard_triggered`（`action=hint`），阻止该次重复调用并向模型注入温和的换思路提示；同一任务再次命中时记录 `action=break` 并熔断。默认同时识别“完全相同的工具名 + 参数连续出现 3 次”和“同一文件连续编辑失败 3 次”。
 
 ## 评测

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 VALID_PROTOCOLS = {"anthropic", "openai", "openai-compat"}
 
 VALID_PERMISSION_MODES = {
@@ -251,6 +253,7 @@ def validate_budget(raw_budget: dict | None) -> dict:
     if (
         not isinstance(max_cost, (int, float))
         or isinstance(max_cost, bool)
+        or not math.isfinite(max_cost)
         or max_cost < 0
     ):
         raise ConfigError("'budget.max_cost' must be a non-negative number")
@@ -265,7 +268,8 @@ def validate_budget(raw_budget: dict | None) -> dict:
         key = aliases.get(raw_key, raw_key)
         if key not in allowed:
             raise ConfigError(f"unknown budget price key: {raw_key}")
-        if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+        if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                or not math.isfinite(value) or value < 0):
             raise ConfigError(f"'budget.prices.{raw_key}' must be a non-negative number")
         prices[key] = float(value)
     if max_cost > 0 and not any(prices.values()):

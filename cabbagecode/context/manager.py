@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
+from cabbagecode.budget import BudgetLimitReached
 from cabbagecode.conversation import (
     ConversationManager,
     Message,
@@ -778,6 +779,8 @@ async def auto_compact(
             llm_output = collected_text
             break
 
+        except BudgetLimitReached:
+            raise
         except Exception as e:
             err_msg = str(e).lower()
             if "prompt" in err_msg and "long" in err_msg or "too many" in err_msg:

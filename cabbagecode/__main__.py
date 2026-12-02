@@ -167,7 +167,6 @@ async def _run_prompt(
 ) -> int:
     from cabbagecode.agent import (
         Agent,
-        BudgetExceeded,
         CompactNotification,
         ErrorEvent,
         LoopComplete,
@@ -182,7 +181,7 @@ async def _run_prompt(
         TurnComplete,
         UsageEvent,
     )
-    from cabbagecode.budget import BudgetGuard, parse_price_spec
+    from cabbagecode.budget import BudgetGuard, BudgetLimitReached, TOKEN_KEYS, parse_price_spec
     from cabbagecode.client import create_client, resolve_context_window
     from cabbagecode.conversation import ConversationManager
     from cabbagecode.memory.instructions import load_instructions
@@ -200,7 +199,6 @@ async def _run_prompt(
     from cabbagecode.tools.impl.tool_search import ToolSearchTool
     from cabbagecode.tools.mcp_call import McpCallTool
     from cabbagecode.teams.manager import TeamManager
-    from cabbagecode.teams.models import BackendType
     from cabbagecode.tools.team_create import TeamCreateTool
     from cabbagecode.tools.team_delete import TeamDeleteTool
     from cabbagecode.worktree import WorktreeManager
@@ -357,12 +355,8 @@ async def _run_prompt(
     stop_reason = "error"
     last_error = ""
     turns_seen = 0
-    total_input = 0
-    total_output = 0
-    total_cache_read = 0
-    total_cache_creation = 0
+    usage = dict.fromkeys(TOKEN_KEYS, 0)
     tool_calls: list[dict] = []
-    budget_exceeded = False
 
     async for event in agent.run(conv):
         if isinstance(event, StreamText):
@@ -399,18 +393,10 @@ async def _run_prompt(
                 })
 
         elif isinstance(event, UsageEvent):
-            total_input = event.input_tokens
-            total_output = event.output_tokens
-            total_cache_read = event.cache_read
-            total_cache_creation = event.cache_creation
-            if is_json:
-                emit_json({
-                    "type": "usage",
-                    "input_tokens": event.input_tokens,
-                    "output_tokens": event.output_tokens,
-                    "cache_read": event.cache_read,
-                    "cache_creation": event.cache_creation,
-                })
+            updated_usage = {key: getattr(event, key) for key in TOKEN_KEYS}
+            if is_json and (budget_guard is None or usage != updated_usage):
+                emit_json({"type": "usage", **updated_usage})
+            usage = updated_usage
 
         elif isinstance(event, LoopGuardTriggered):
             if event.action == "break":
@@ -428,23 +414,6 @@ async def _run_prompt(
             else:
                 print(f"Loop guard: {event.message}", file=sys.stderr, flush=True)
 
-        elif isinstance(event, BudgetExceeded):
-            budget_exceeded = True
-            stop_reason = "budget_exceeded"
-            last_error = event.message
-            if is_json:
-                emit_json({
-                    "type": "budget_exceeded",
-                    "kind": event.kind,
-                    "limit": event.limit,
-                    "actual": event.actual,
-                    "total_tokens": event.total_tokens,
-                    "estimated_cost": event.estimated_cost,
-                    "message": event.message,
-                })
-            else:
-                print(f"Budget exceeded: {event.message}", file=sys.stderr, flush=True)
-
         elif isinstance(event, TurnComplete):
             turns_seen = event.turn
             if is_json:
@@ -452,35 +421,20 @@ async def _run_prompt(
 
         elif isinstance(event, LoopComplete):
             finished = True
-            # 最终结果：stream-json 输出 result 行，text 模式直接打印文本
-            elapsed_ms = int((time.monotonic() - start) * 1000)
-            if is_json:
-                emit_json({
-                    "type": "result",
-                    "result": text_buf,
-                    "duration_ms": elapsed_ms,
-                    "num_turns": event.total_turns,
-                    "tool_calls": tool_calls,
-                    "usage": {
-                        "input_tokens": total_input,
-                        "output_tokens": total_output,
-                        "cache_read": total_cache_read,
-                        "cache_creation": total_cache_creation,
-                    },
-                    "stop_reason": "end_turn",
-                    "is_error": False,
-                })
-            else:
-                print(text_buf, end="", flush=True)
+            turns_seen = event.total_turns
+            stop_reason = "end_turn"
             break
 
         elif isinstance(event, ErrorEvent):
             last_error = event.message
             if "maximum iterations" in event.message:
                 stop_reason = "max_turns"
-            if is_json and not (budget_exceeded and stop_reason == "budget_exceeded"):
+            decision = budget_guard.decision if budget_guard else None
+            if decision is not None and event.message == decision.message:
+                continue  # The final budget event uses the settled usage totals.
+            if is_json:
                 emit_json({"type": "error", "message": event.message})
-            elif not is_json and not (budget_exceeded and stop_reason == "budget_exceeded"):
+            else:
                 print(f"Error: {event.message}", file=sys.stderr, flush=True)
 
         elif isinstance(event, CompactNotification):
@@ -501,54 +455,81 @@ async def _run_prompt(
             else:
                 print(f"Permission denied (non-interactive): {event.tool_name}", file=sys.stderr, flush=True)
 
-    if not finished:
-        # 没有正常结束（撞到 --max-turns 或出错）：也补一行 result，便于脚本判断
-        elapsed_ms = int((time.monotonic() - start) * 1000)
+    def handle_followup_event(event: dict) -> None:
+        nonlocal text_buf, turns_seen
+        if event["type"] == "usage":
+            turns_seen += 1
+        elif event["type"] == "stream_text":
+            text = event["text"]
+            text_buf += f"\n{text}" if text_buf else text
+            if is_json:
+                emit_json({"type": "assistant", "text": text})
+
+    # Wait for teammates before publishing the single terminal result.
+    if team_manager.list_teams() and stop_reason != "loop_guard":
+        for _ in range(90):
+            if budget_guard is not None and budget_guard.decision is not None:
+                break
+            await asyncio.sleep(2)
+            notes = drain_notifications()
+            if not notes:
+                if not task_manager._async_tasks:
+                    break
+                continue
+            for note in notes:
+                conv.add_system_reminder(note)
+            try:
+                await agent.run_to_completion(
+                    "Teammate notifications received. Process them and continue.",
+                    conv,
+                    event_callback=handle_followup_event,
+                )
+            except BudgetLimitReached:
+                break
+
+    decision = None
+    if budget_guard is not None:
+        await budget_guard.close()
+        await task_manager.cancel_pending()
+        settled_usage = budget_guard.usage
+        if is_json and usage != settled_usage:
+            emit_json({"type": "usage", **settled_usage})
+        usage = settled_usage
+        decision = budget_guard.decision
+
+    if decision is not None:
+        finished = False
+        stop_reason = "budget_exceeded"
+        last_error = decision.message
         if is_json:
             emit_json({
-                "type": "result",
-                "result": text_buf,
-                "is_error": True,
-                "error": last_error,
-                "duration_ms": elapsed_ms,
-                "num_turns": turns_seen,
-                "tool_calls": tool_calls,
-                "usage": {
-                    "input_tokens": total_input,
-                    "output_tokens": total_output,
-                    "cache_read": total_cache_read,
-                    "cache_creation": total_cache_creation,
-                },
-                "stop_reason": stop_reason,
+                "type": "budget_exceeded",
+                "kind": decision.kind,
+                "limit": decision.limit,
+                "actual": decision.actual,
+                "total_tokens": decision.total_tokens,
+                "estimated_cost": decision.estimated_cost,
+                "message": decision.message,
             })
-    exit_code = 0 if finished else (BUDGET_EXIT_CODE if budget_exceeded else 1)
-
-    # 如果有 team 在运行，轮询等待 teammate 完成
-    if not team_manager._teams or budget_exceeded or stop_reason == "loop_guard":
-        return exit_code
-
-    for i in range(90):
-        await asyncio.sleep(2)
-        running = {k: not t.done() for k, t in task_manager._async_tasks.items()}
-        completed_ids = [t.id for t in task_manager._tasks.values() if t.status != "running"]
-        print(f"[poll {i}] running={running} completed={completed_ids} teams={list(team_manager._teams.keys())} queue_size={task_manager._notify_queue.qsize()}", file=sys.stderr, flush=True)
-        notes = drain_notifications()
-        if not notes:
-            has_running = any(v for v in running.values())
-            if not has_running:
-                print(f"[poll {i}] no running tasks, breaking", file=sys.stderr, flush=True)
-                break
-            continue
-        for note in notes:
-            conv.add_system_reminder(note)
-        # 后续 team 轮询仍用 run_to_completion，避免重复事件循环
-        last_result = await agent.run_to_completion(
-            "Teammate notifications received. Process them and continue.", conv
-        )
-        if is_json:
-            emit_json({"type": "assistant", "text": last_result})
         else:
-            print(last_result, flush=True)
+            print(f"Budget exceeded: {decision.message}", file=sys.stderr, flush=True)
+
+    if is_json:
+        result = {
+            "type": "result",
+            "result": text_buf,
+            "duration_ms": int((time.monotonic() - start) * 1000),
+            "num_turns": turns_seen,
+            "tool_calls": tool_calls,
+            "usage": usage,
+            "stop_reason": stop_reason,
+            "is_error": not finished,
+        }
+        if not finished:
+            result["error"] = last_error
+        emit_json(result)
+    elif finished:
+        print(text_buf, end="", flush=True)
 
     if mcp_manager is not None:
         # 多个 stdio 服务器同时收尾时，底层的 anyio cancel scope 会互相打断并抛
@@ -557,7 +538,7 @@ async def _run_prompt(
             await mcp_manager.shutdown()
         except (Exception, asyncio.CancelledError):
             pass
-    return exit_code
+    return BUDGET_EXIT_CODE if decision is not None else (0 if finished else 1)
 
 
 def _parse_teammate_flags(args: list[str]) -> tuple[str, str] | None:

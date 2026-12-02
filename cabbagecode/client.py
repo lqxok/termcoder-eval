@@ -7,6 +7,7 @@ from typing import Any, AsyncIterator
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 
+from cabbagecode.budget import BudgetGuard
 from cabbagecode.config import ProviderConfig
 from cabbagecode.conversation import ConversationManager
 from cabbagecode.mcp.loading_strategy import NATIVE_TOOL_SEARCH_BETA
@@ -122,6 +123,36 @@ class LLMClient(ABC):
 
     def set_max_output_tokens(self, tokens: int) -> None:
         pass
+
+
+class BudgetedClient(LLMClient):
+    """Meter every model response against the same run's budget."""
+
+    def __init__(self, client: LLMClient, budget: BudgetGuard) -> None:
+        self._client = client
+        self.budget = budget
+
+    async def stream(
+        self,
+        conversation: ConversationManager,
+        system: str = "",
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        # Usage is reported at the end of a response. Serializing model requests
+        # allows only one request to consume the remaining budget at a time.
+        async with self.budget.request_lock:
+            self.budget.check_available()
+            recorded = False
+            async for event in self._client.stream(conversation, system=system, tools=tools):
+                if isinstance(event, StreamEnd) and not recorded:
+                    self.budget.record(
+                        event.input_tokens, event.output_tokens, event.cache_read, event.cache_creation
+                    )
+                    recorded = True
+                yield event
+
+    def set_max_output_tokens(self, tokens: int) -> None:
+        self._client.set_max_output_tokens(tokens)
 
 
 def _supports_adaptive_thinking(model: str) -> bool:
