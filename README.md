@@ -94,3 +94,24 @@ uv run pytest -q
 - **越界审计**：评测污染审计新增对 `../` 与 `~/` 路径的检测（绝对路径不查，因为 Windows 上工作区本身就在用户目录下）。
 
 新增测试见 `tests/test_eval_analysis.py`。上游项目：https://github.com/4sa1ary9/CabbageCode
+
+### Markdown 诊断输出示例（模拟数据）
+
+```powershell
+uv run python -m cabbagecode.eval_analysis --results runs/a.jsonl --traj runs/ --format md
+```
+
+```markdown
+### a.jsonl
+
+| 指标 | 值 |
+| --- | --- |
+| 题目数 | 3 |
+| 干净通过 | 1 (33.3%) |
+| Wilson 95% CI | [6.1%, 79.2%] |
+
+| 失败主因 | 题数 | 任务 |
+| --- | --- | --- |
+| `timeout` | 1 | b |
+| `loop` | 1 | c |
+```

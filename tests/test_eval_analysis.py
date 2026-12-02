@@ -1,6 +1,6 @@
 import json
 
-from cabbagecode.eval_analysis import analyze, classify_failure, wilson_interval
+from cabbagecode.eval_analysis import analyze, classify_failure, main, to_markdown, wilson_interval
 from cabbagecode.evals import aggregate, parse_stream
 
 
@@ -61,3 +61,21 @@ def test_aggregate_includes_ci():
     run = [{"task_id": "a", "passed": True}, {"task_id": "b", "passed": False}]
     agg = aggregate([run, run])
     assert agg["pass_rate_ci95"][0] < 0.5 < agg["pass_rate_ci95"][1]
+
+
+def test_to_markdown_and_cli_md(tmp_path, capsys):
+    p = tmp_path / "run.jsonl"
+    p.write_text(
+        "\n".join([
+            json.dumps({"task_id": "t1", "passed": True}),
+            json.dumps({"task_id": "t2", "passed": False, "timed_out": True}),
+        ]),
+        encoding="utf-8",
+    )
+    assert main(["--results", str(p), "--format", "md"]) == 0
+    out = capsys.readouterr().out
+    assert "### run.jsonl" in out
+    assert "Wilson 95% CI" in out
+    assert "`timeout`" in out and "t2" in out
+    md_empty = to_markdown({"tasks": 1, "clean_pass": 1, "clean_pass_rate": 1.0, "clean_pass_ci95": (0.207, 1.0), "failure_causes": {}})
+    assert "无失败题目" in md_empty

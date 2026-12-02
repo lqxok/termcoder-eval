@@ -131,15 +131,42 @@ def analyze(rows: list[dict], traj_dir: Path | None = None) -> dict:
     }
 
 
+def to_markdown(report: dict, title: str = "Eval Analysis") -> str:
+    """把 analyze() 的结果渲染成 Markdown 诊断表，方便直接贴进实验报告。"""
+    lo, hi = report["clean_pass_ci95"]
+    lines = [
+        f"### {title}",
+        "",
+        "| 指标 | 值 |",
+        "| --- | --- |",
+        f"| 题目数 | {report['tasks']} |",
+        f"| 干净通过 | {report['clean_pass']} ({report['clean_pass_rate']:.1%}) |",
+        f"| Wilson 95% CI | [{lo:.1%}, {hi:.1%}] |",
+    ]
+    causes = report.get("failure_causes") or {}
+    if causes:
+        lines += ["", "| 失败主因 | 题数 | 任务 |", "| --- | --- | --- |"]
+        for cause, tasks in causes.items():
+            lines.append(f"| `{cause}` | {len(tasks)} | {', '.join(tasks)} |")
+    else:
+        lines += ["", "_无失败题目。_"]
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m cabbagecode.eval_analysis", description=__doc__.splitlines()[0])
     ap.add_argument("--results", type=Path, nargs="+", required=True, help="评测输出的 jsonl，可多轮")
     ap.add_argument("--traj", type=Path, default=None, help="--save-dir 保存的事件流目录，提供后分类更准")
+    ap.add_argument("--format", choices=["json", "md"], default="json", help="输出格式：json 或 md")
     args = ap.parse_args(argv)
     for path in args.results:
         rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        print(f"== {path.name}")
-        print(json.dumps(analyze(rows, args.traj), ensure_ascii=False, indent=2))
+        res = analyze(rows, args.traj)
+        if args.format == "md":
+            print(to_markdown(res, title=path.name))
+        else:
+            print(f"== {path.name}")
+            print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
 
 
