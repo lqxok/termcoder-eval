@@ -11,6 +11,7 @@ from typing import Any, AsyncIterator, Callable
 
 from pydantic import ValidationError
 
+from cabbagecode.budget import BudgetDecision, BudgetGuard
 from cabbagecode.client import LLMClient
 from cabbagecode.context import (
     CompactBoundary,
@@ -22,6 +23,7 @@ from cabbagecode.context import (
     ensure_session_dir,
     is_spill_readback,
     mask_old_tool_results,
+    LoopDetector,
 )
 from cabbagecode.conversation import ConversationManager, ToolResultBlock, ToolUseBlock
 from cabbagecode.conversation_pairing import REJECTED_TOOL_RESULT
@@ -133,6 +135,26 @@ class HookEvent:
     success: bool
 
 
+@dataclass
+class LoopGuardTriggered:
+    reason: str
+    action: str
+    message: str
+    tool_name: str
+    arguments: dict[str, Any]
+    file_path: str = ""
+
+
+@dataclass
+class BudgetExceeded:
+    kind: str
+    limit: float
+    actual: float
+    total_tokens: int
+    estimated_cost: float
+    message: str
+
+
 class PermissionResponse(Enum):
     ALLOW = "allow"
     DENY = "deny"
@@ -159,6 +181,8 @@ AgentEvent = (
     | PermissionRequest
     | CompactNotification
     | HookEvent
+    | LoopGuardTriggered
+    | BudgetExceeded
 )
 
 
@@ -307,6 +331,8 @@ class Agent:
         instructions_content: str = "",
         memory_manager: MemoryManager | None = None,
         hook_engine: HookEngine | None = None,
+        loop_detector: LoopDetector | None = None,
+        budget_guard: BudgetGuard | None = None,
     ) -> None:
         self.client = client
         self.registry = registry
@@ -330,6 +356,8 @@ class Agent:
         self.instructions_content = instructions_content
         self.memory_manager = memory_manager
         self.hook_engine = hook_engine
+        self.loop_detector = loop_detector or LoopDetector()
+        self.budget_guard = budget_guard
         self._loop_count = 0
         # 记忆提取合并策略：_extracting 期间触发新请求会标记 _pending_extraction，
         # _extracting: 标记是否有提取正在进行
@@ -453,6 +481,7 @@ class Agent:
 
     async def run(self, conversation: ConversationManager) -> AsyncIterator[AgentEvent]:
         self._current_conversation = conversation
+        self.loop_detector.reset()
         env_context = build_environment_context(
             self.work_dir, self.active_skills, self._skill_catalog, self._agent_catalog
         )
@@ -585,22 +614,44 @@ class Agent:
             collector = StreamCollector()
             executor = StreamingExecutor()
             deferred_tool_calls: list[ToolCallComplete] = []
+            blocked_tool_calls: dict[str, tuple[ToolCallComplete, LoopGuardTriggered]] = {}
+            guard_reminders: list[str] = []
+            loop_break_message = ""
             llm_stream = self.client.stream(conversation, system=system, tools=tools)
             async for event in collector.consume(llm_stream):
                 # 流式工具执行：收到完整 tool_use 就立刻提交执行，不等整个响应结束
                 if isinstance(event, ToolUseEvent):
                     tc = collector.response.tool_calls[-1]
+                    guard_decision = self.loop_detector.observe_tool_call(
+                        tc.tool_name, tc.arguments
+                    )
+                    if guard_decision is not None:
+                        guard_event = LoopGuardTriggered(
+                            reason=guard_decision.reason,
+                            action=guard_decision.action,
+                            message=guard_decision.message,
+                            tool_name=guard_decision.tool_name,
+                            arguments=guard_decision.arguments,
+                            file_path=guard_decision.file_path,
+                        )
+                        blocked_tool_calls[tc.tool_id] = (tc, guard_event)
+                        guard_reminders.append(guard_event.message)
+                        if guard_event.action == "break":
+                            loop_break_message = guard_event.message
                     # 需要交互式权限确认的工具延迟到流结束后顺序执行
-                    tool = self.registry.get(tc.tool_name)
-                    needs_ask = False
-                    if tool and self.permission_checker:
-                        decision = self.permission_checker.check(tool, tc.arguments)
-                        needs_ask = decision.effect == "ask"
-                    if needs_ask:
-                        deferred_tool_calls.append(tc)
                     else:
-                        executor.submit(self._execute_single_tool_direct(tc))
+                        tool = self.registry.get(tc.tool_name)
+                        needs_ask = False
+                        if tool and self.permission_checker:
+                            decision = self.permission_checker.check(tool, tc.arguments)
+                            needs_ask = decision.effect == "ask"
+                        if needs_ask:
+                            deferred_tool_calls.append(tc)
+                        else:
+                            executor.submit(self._execute_single_tool_direct(tc))
                 yield event
+                if isinstance(event, ToolUseEvent) and event.tool_id in blocked_tool_calls:
+                    yield blocked_tool_calls[event.tool_id][1]
 
             response = collector.response
 
@@ -620,13 +671,23 @@ class Agent:
                 cache_read=self.total_cache_read,
                 cache_creation=self.total_cache_creation,
             )
+            budget_decision: BudgetDecision | None = None
+            if self.budget_guard is not None:
+                budget_decision = self.budget_guard.check(
+                    self.total_input_tokens,
+                    self.total_output_tokens,
+                    self.total_cache_read,
+                    self.total_cache_creation,
+                )
 
             conv_thinking = [
                 ConvThinkingBlock(thinking=tb.thinking, signature=tb.signature)
                 for tb in response.thinking_blocks
             ]
 
-            if response.stop_reason == "max_tokens":
+            # 会话预算优先于单轮输出截断恢复；预算已经触发时不得为了补全
+            # 当前回答再次请求模型。
+            if response.stop_reason == "max_tokens" and budget_decision is None:
                 if not max_tokens_escalated:
                     self.client.set_max_output_tokens(MAX_TOKENS_CEILING)
                     max_tokens_escalated = True
@@ -660,6 +721,18 @@ class Agent:
                 conversation.add_assistant_message(
                     response.text, thinking_blocks=conv_thinking
                 )
+                if budget_decision is not None:
+                    yield TurnComplete(turn=iteration)
+                    yield BudgetExceeded(
+                        kind=budget_decision.kind,
+                        limit=budget_decision.limit,
+                        actual=budget_decision.actual,
+                        total_tokens=budget_decision.total_tokens,
+                        estimated_cost=budget_decision.estimated_cost,
+                        message=budget_decision.message,
+                    )
+                    yield ErrorEvent(message=budget_decision.message)
+                    break
                 self._loop_count += 1
                 if (
                     self._loop_count % MEMORY_EXTRACTION_INTERVAL == 0
@@ -715,6 +788,7 @@ class Agent:
             # 收集流式执行器中已提交的工具结果（工具在 LLM 流式输出期间已开始执行）
             tool_results: list[ToolResultBlock] = []
             streaming_results = await executor.collect_results()
+            tool_calls_by_id = {tc.tool_id: tc for tc in response.tool_calls}
 
             for br in streaming_results:
                 content = self._maybe_persist_or_truncate(
@@ -734,6 +808,41 @@ class Agent:
                     output=br.result.output,
                     is_error=br.result.is_error,
                     elapsed=br.elapsed,
+                )
+                tc = tool_calls_by_id.get(br.tool_id)
+                if tc is not None:
+                    guard_decision = self.loop_detector.observe_tool_result(
+                        tc.tool_name, tc.arguments, is_error=br.result.is_error
+                    )
+                    if guard_decision is not None:
+                        guard_event = LoopGuardTriggered(
+                            reason=guard_decision.reason,
+                            action=guard_decision.action,
+                            message=guard_decision.message,
+                            tool_name=guard_decision.tool_name,
+                            arguments=guard_decision.arguments,
+                            file_path=guard_decision.file_path,
+                        )
+                        guard_reminders.append(guard_event.message)
+                        if guard_event.action == "break":
+                            loop_break_message = guard_event.message
+                        yield guard_event
+
+            for tc, guard_event in blocked_tool_calls.values():
+                blocked_output = f"Loop guard blocked this call: {guard_event.message}"
+                tool_results.append(
+                    ToolResultBlock(
+                        tool_use_id=tc.tool_id,
+                        content=blocked_output,
+                        is_error=True,
+                    )
+                )
+                yield ToolResultEvent(
+                    tool_id=tc.tool_id,
+                    tool_name=tc.tool_name,
+                    output=blocked_output,
+                    is_error=True,
+                    elapsed=0.0,
                 )
 
             # 需要交互式权限确认的工具，在流结束后顺序执行
@@ -768,6 +877,22 @@ class Agent:
                     is_error=result.is_error,
                     elapsed=elapsed,
                 )
+                guard_decision = self.loop_detector.observe_tool_result(
+                    tc.tool_name, tc.arguments, is_error=result.is_error
+                )
+                if guard_decision is not None:
+                    guard_event = LoopGuardTriggered(
+                        reason=guard_decision.reason,
+                        action=guard_decision.action,
+                        message=guard_decision.message,
+                        tool_name=guard_decision.tool_name,
+                        arguments=guard_decision.arguments,
+                        file_path=guard_decision.file_path,
+                    )
+                    guard_reminders.append(guard_event.message)
+                    if guard_event.action == "break":
+                        loop_break_message = guard_event.message
+                    yield guard_event
 
             exit_plan_called = any(
                 tc.tool_name == "ExitPlanMode" for tc in response.tool_calls
@@ -776,6 +901,8 @@ class Agent:
             # 合计超限的情况。进历史前把整批处理完，消息一出生就是终态
             apply_tool_result_budget(tool_results, self.session_dir, exempt_ids)
             conversation.add_tool_results_message(tool_results)
+            for reminder in guard_reminders:
+                conversation.add_system_reminder(reminder)
 
             # 非阻塞 memory recall：工具执行完后检查 prefetch 是否就绪
             if self.memory_recall_task and not self._memory_recall_consumed:
@@ -787,6 +914,24 @@ class Agent:
                     except Exception:
                         pass
                     self._memory_recall_consumed = True
+
+            if budget_decision is not None:
+                yield TurnComplete(turn=iteration)
+                yield BudgetExceeded(
+                    kind=budget_decision.kind,
+                    limit=budget_decision.limit,
+                    actual=budget_decision.actual,
+                    total_tokens=budget_decision.total_tokens,
+                    estimated_cost=budget_decision.estimated_cost,
+                    message=budget_decision.message,
+                )
+                yield ErrorEvent(message=budget_decision.message)
+                break
+
+            if loop_break_message:
+                yield TurnComplete(turn=iteration)
+                yield ErrorEvent(message=loop_break_message)
+                break
 
             if exit_plan_called:
                 yield TurnComplete(turn=iteration)

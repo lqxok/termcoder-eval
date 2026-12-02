@@ -21,6 +21,7 @@ from cabbagecode.agent import (
     ErrorEvent,
     HookEvent,
     LoopComplete,
+    LoopGuardTriggered,
     PermissionRequest,
     PermissionResponse,
     RetryEvent,
@@ -1403,6 +1404,10 @@ class CabbageCodeApp(App):
 
                 elif isinstance(event, RetryEvent):
                     self._show_system_message(f"↻ Retrying: {event.reason}")
+
+                elif isinstance(event, LoopGuardTriggered):
+                    icon = "⚠" if event.action == "hint" else "■"
+                    self._show_system_message(f"{icon} Loop guard: {event.message}")
 
                 elif isinstance(event, ToolUseEvent):
                     if accumulated_text:

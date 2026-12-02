@@ -19,6 +19,7 @@ from cabbagecode.context.manager import (
     ensure_session_dir,
     mask_old_tool_results,
 )
+from cabbagecode.context.loop_guard import LoopDetector, LoopGuardDecision
 
 
 __all__ = [
@@ -39,5 +40,7 @@ __all__ = [
     "compute_compact_threshold",
     "ensure_session_dir",
     "mask_old_tool_results",
+    "LoopDetector",
+    "LoopGuardDecision",
 ]
 

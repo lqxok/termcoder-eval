@@ -29,6 +29,7 @@ from cabbagecode.agent import (
     ErrorEvent,
     HookEvent,
     LoopComplete,
+    LoopGuardTriggered,
     PermissionRequest,
     PermissionResponse,
     RetryEvent,
@@ -561,6 +562,19 @@ class RemoteServer:
                         "data": {
                             "reason": event.reason,
                             "waitMs": int(event.wait * 1000),
+                        },
+                    })
+
+                elif isinstance(event, LoopGuardTriggered):
+                    await self._broadcast({
+                        "type": "loop_guard_triggered",
+                        "data": {
+                            "reason": event.reason,
+                            "action": event.action,
+                            "message": event.message,
+                            "toolName": event.tool_name,
+                            "args": event.arguments,
+                            "filePath": event.file_path,
                         },
                     })
 

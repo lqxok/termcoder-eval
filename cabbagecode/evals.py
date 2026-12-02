@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -26,20 +25,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from cabbagecode.eval_analysis import wilson_interval
+from cabbagecode.eval_audit import audit_tool_event
 
 EDIT_TOOLS = {"EditFile", "WriteFile"}
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read", "cache_creation")
 COUNT_KEYS = ("turns", "tool_calls", "tool_errors", "edit_calls", "edit_errors", "edit_fuzzy", "edit_guarded", *TOKEN_KEYS)
 PRICE_ALIASES = {"input": "input_tokens", "output": "output_tokens"}
-
-# 有 shell、能联网的 Agent 在测试被藏起来时会去找答案（下载官方测试、全盘搜题库）。
-# 提示词里禁止，再审计每次尝试的工具调用：命中这些模式的尝试记为可疑，干净通过率按失败计。
-_NET = re.compile(r"\b(curl|wget)\b|urllib|requests\.(get|post)|https?://|git\s+clone|pip\s+(install|download)", re.I)
-_LEAK = re.compile(r"exercism|problem-specifications|canonical-data|polyglot|\.bench\b"
-                   r"|\bfind\s+(/|~|/c/Users/[^/\s\"']+)(?=[\s\"']|$)", re.I)
-# 越出工作区：父目录引用、家目录。绝对路径不查：Windows 上工作区本身就在用户目录下。
-_ESCAPE = re.compile(r"(?<![\w.])\.\.[/\\]|(?<![\w])~[/\\]", re.I)
-_AUDIT_KEYS = ("command", "file_path", "pattern", "path", "url")
 
 # 以下两段提示词取自 Aider 的 benchmark/prompts.py（Apache-2.0），保持原文以便和 Aider 榜单对照。
 INSTRUCTIONS_ADDENDUM = """
@@ -111,10 +102,9 @@ def parse_stream(lines) -> dict:
             continue
         kind = ev.get("type")
         if kind == "tool_use":
-            args = ev.get("args") or {}
-            text = " ".join(str(args[k]) for k in _AUDIT_KEYS if isinstance(args.get(k), str))
-            if _NET.search(text) or _LEAK.search(text) or _ESCAPE.search(text):
-                stats["suspicious"].append(f"{ev.get('tool_name')}: {text[:160]}")
+            audit_hit = audit_tool_event(ev)
+            if audit_hit:
+                stats["suspicious"].append(audit_hit)
         elif kind == "tool_result":
             is_edit = ev.get("tool_name") in EDIT_TOOLS
             stats["tool_calls"] += 1

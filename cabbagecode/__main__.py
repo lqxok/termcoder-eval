@@ -14,6 +14,8 @@ from cabbagecode.config import ConfigError, load_config
 from cabbagecode.hooks import HookConfigError, HookEngine, load_hooks
 from cabbagecode.permissions import PermissionMode
 
+BUDGET_EXIT_CODE = 2
+
 
 def main() -> None:
     # 队友 worker 模式：由 tmux/iTerm2 窗格用 `-m cabbagecode --teammate ...` 拉起。
@@ -58,6 +60,23 @@ def main() -> None:
         help="Stop -p mode after N agent turns (0 = no limit); exits with code 1 when hit",
     )
     parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Stop -p mode when cumulative token usage reaches N (overrides config budget)",
+    )
+    parser.add_argument(
+        "--max-cost",
+        type=float,
+        default=None,
+        help="Stop -p mode when estimated USD cost reaches this amount (exit code 2)",
+    )
+    parser.add_argument(
+        "--price",
+        default=None,
+        help="USD / 1M tokens for --max-cost: input=3,output=15,cache_read=0.3,cache_creation=3.75",
+    )
+    parser.add_argument(
         "--remote",
         action="store_true",
         default=False,
@@ -89,7 +108,17 @@ def main() -> None:
 
     if args.p is not None:
         output_format = getattr(args, "output_format", "text")
-        sys.exit(asyncio.run(_run_prompt(config, permission_mode, hook_engine, args.p, output_format, args.max_turns)))
+        sys.exit(asyncio.run(_run_prompt(
+            config,
+            permission_mode,
+            hook_engine,
+            args.p,
+            output_format,
+            args.max_turns,
+            max_tokens=args.max_tokens,
+            max_cost=args.max_cost,
+            price_spec=args.price,
+        )))
 
     # Remote 模式：启动 WebSocket 服务器，浏览器访问 http://localhost:18888
     if args.remote:
@@ -124,12 +153,25 @@ def main() -> None:
     app.run()
 
 
-async def _run_prompt(config, permission_mode, hook_engine, prompt: str, output_format: str = "text", max_turns: int = 0) -> int:
+async def _run_prompt(
+    config,
+    permission_mode,
+    hook_engine,
+    prompt: str,
+    output_format: str = "text",
+    max_turns: int = 0,
+    *,
+    max_tokens: int | None = None,
+    max_cost: float | None = None,
+    price_spec: str | None = None,
+) -> int:
     from cabbagecode.agent import (
         Agent,
+        BudgetExceeded,
         CompactNotification,
         ErrorEvent,
         LoopComplete,
+        LoopGuardTriggered,
         PermissionRequest,
         PermissionResponse,
         RetryEvent,
@@ -140,6 +182,7 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str, output_
         TurnComplete,
         UsageEvent,
     )
+    from cabbagecode.budget import BudgetGuard, parse_price_spec
     from cabbagecode.client import create_client, resolve_context_window
     from cabbagecode.conversation import ConversationManager
     from cabbagecode.memory.instructions import load_instructions
@@ -168,6 +211,26 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str, output_
     def emit_json(obj: dict) -> None:
         """输出一行 NDJSON 到 stdout"""
         print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+    budget_config = getattr(config, "budget", None)
+    resolved_max_tokens = (
+        max_tokens if max_tokens is not None else getattr(budget_config, "max_tokens", 0)
+    )
+    resolved_max_cost = (
+        max_cost if max_cost is not None else getattr(budget_config, "max_cost", 0.0)
+    )
+    prices = dict(getattr(budget_config, "prices", {}) or {})
+    try:
+        if price_spec is not None:
+            prices.update(parse_price_spec(price_spec))
+        budget_guard = (
+            BudgetGuard(resolved_max_tokens, resolved_max_cost, prices)
+            if resolved_max_tokens or resolved_max_cost
+            else None
+        )
+    except ValueError as exc:
+        print(f"Budget configuration error: {exc}", file=sys.stderr, flush=True)
+        return BUDGET_EXIT_CODE
 
     provider = config.providers[0]
     client = create_client(provider)
@@ -203,6 +266,7 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str, output_
         instructions_content=instructions,
         hook_engine=hook_engine,
         max_iterations=max_turns,
+        budget_guard=budget_guard,
     )
 
     wt_cfg = config.worktree or WorktreeConfig()
@@ -298,6 +362,7 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str, output_
     total_cache_read = 0
     total_cache_creation = 0
     tool_calls: list[dict] = []
+    budget_exceeded = False
 
     async for event in agent.run(conv):
         if isinstance(event, StreamText):
@@ -347,6 +412,39 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str, output_
                     "cache_creation": event.cache_creation,
                 })
 
+        elif isinstance(event, LoopGuardTriggered):
+            if event.action == "break":
+                stop_reason = "loop_guard"
+            if is_json:
+                emit_json({
+                    "type": "loop_guard_triggered",
+                    "reason": event.reason,
+                    "action": event.action,
+                    "message": event.message,
+                    "tool_name": event.tool_name,
+                    "args": event.arguments,
+                    "file_path": event.file_path,
+                })
+            else:
+                print(f"Loop guard: {event.message}", file=sys.stderr, flush=True)
+
+        elif isinstance(event, BudgetExceeded):
+            budget_exceeded = True
+            stop_reason = "budget_exceeded"
+            last_error = event.message
+            if is_json:
+                emit_json({
+                    "type": "budget_exceeded",
+                    "kind": event.kind,
+                    "limit": event.limit,
+                    "actual": event.actual,
+                    "total_tokens": event.total_tokens,
+                    "estimated_cost": event.estimated_cost,
+                    "message": event.message,
+                })
+            else:
+                print(f"Budget exceeded: {event.message}", file=sys.stderr, flush=True)
+
         elif isinstance(event, TurnComplete):
             turns_seen = event.turn
             if is_json:
@@ -380,9 +478,9 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str, output_
             last_error = event.message
             if "maximum iterations" in event.message:
                 stop_reason = "max_turns"
-            if is_json:
+            if is_json and not (budget_exceeded and stop_reason == "budget_exceeded"):
                 emit_json({"type": "error", "message": event.message})
-            else:
+            elif not is_json and not (budget_exceeded and stop_reason == "budget_exceeded"):
                 print(f"Error: {event.message}", file=sys.stderr, flush=True)
 
         elif isinstance(event, CompactNotification):
@@ -423,10 +521,10 @@ async def _run_prompt(config, permission_mode, hook_engine, prompt: str, output_
                 },
                 "stop_reason": stop_reason,
             })
-    exit_code = 0 if finished else 1
+    exit_code = 0 if finished else (BUDGET_EXIT_CODE if budget_exceeded else 1)
 
     # 如果有 team 在运行，轮询等待 teammate 完成
-    if not team_manager._teams:
+    if not team_manager._teams or budget_exceeded or stop_reason == "loop_guard":
         return exit_code
 
     for i in range(90):

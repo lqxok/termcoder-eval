@@ -7,6 +7,7 @@
 - **Agent 循环**：ReAct 与计划模式；子 Agent、长期协作的 Agent 团队、Git worktree 隔离。
 - **工具**：文件读写与编辑、Bash（Windows 上走 Git Bash）、Glob、Grep、MCP、Skill，工具定义按需加载。
 - **上下文管理**：三层。单批工具结果超预算时溢写到磁盘；上下文过半时把旧工具结果换成占位符，攒够一批才清，减少打断 Prompt Cache；接近窗口上限时全量摘要。另有跨会话记忆。
+- **运行护栏**：连续 3 次重复同一工具调用或反复编辑同一文件失败时，Loop Guard 会阻止调用、提示换思路；再次陷入循环则熔断退出。Token / 费用预算会在每轮 usage 返回后实时检查。
 - **编辑**：精确匹配失败时逐级放宽（行尾空白、首尾空白与缩进、Unicode 标点），唯一命中才写；失败时返回文件里最相似的几行；改 `.py` 后检查语法，把原本合法的文件改坏就撤销。
 - **安全**：五层权限拦截；无交互模式下需审批的调用默认拒绝；远程模式默认只听本机并要求访问令牌；Linux 与 macOS 上可用系统沙箱。
 - **检查点**：影子 git 仓库给每轮结束时的整个工作树拍快照，`/rewind` 连 Bash 造成的改动也能回退，不碰项目自己的 `.git`。
@@ -29,14 +30,28 @@ providers:
     model: deepseek-flash
     context_window: 128000
     max_output_tokens: 32768
+
+# 可选：仅用于无交互模式。价格单位是美元 / 百万 Token。
+budget:
+  max_tokens: 200000
+  max_cost: 1.00
+  prices:
+    input: 0.28
+    output: 0.42
+    cache_read: 0.028
+    cache_creation: 0
 ```
 
 ```powershell
 uv run cabbagecode                      # 交互界面
 uv run cabbagecode -p "解释这个仓库的结构" --output-format stream-json --max-turns 20
+uv run cabbagecode -p "完成任务" --max-tokens 100000
+uv run cabbagecode -p "完成任务" --max-cost 0.50 --price "input=3,output=15,cache_read=0.3,cache_creation=3.75"
 ```
 
-`-p` 是无交互模式：输出 NDJSON 事件流，撞到 `--max-turns` 或出错时退出码为 1。需要放开写文件或执行命令时，显式加 `--mode acceptEdits` 或 `--mode bypassPermissions`。
+`-p` 是无交互模式：输出 NDJSON 事件流，撞到 `--max-turns`、Loop Guard 熔断或普通错误时退出码为 1；触发 `--max-tokens` / `--max-cost` 时输出 `budget_exceeded` 事件并以退出码 2 结束。`--max-cost` 必须同时通过配置中的 `budget.prices` 或命令行 `--price` 提供实际模型价格。CLI 的预算值覆盖配置。需要放开写文件或执行命令时，显式加 `--mode acceptEdits` 或 `--mode bypassPermissions`。
+
+Loop Guard 首次命中会在 `stream-json` 中记录 `loop_guard_triggered`（`action=hint`），阻止该次重复调用并向模型注入温和的换思路提示；同一任务再次命中时记录 `action=break` 并熔断。默认同时识别“完全相同的工具名 + 参数连续出现 3 次”和“同一文件连续编辑失败 3 次”。
 
 ## 评测
 
@@ -92,6 +107,7 @@ uv run pytest -q
 - **失败轨迹分类**：`python -m cabbagecode.eval_analysis --results runs/a.jsonl --traj runs/`，把每道失败题归入主因（污染、超时、Agent 报错、原地打转、先改后读、没跑测试、语法被拦、解法错误），便于判断该改工具还是改提示词。
 - **置信区间**：通过率附 Wilson 95% 区间；`--aggregate` 输出新增 `pass_rate_ci95`。34 题的样本很小，提升必须超出区间才算数。
 - **越界审计**：评测污染审计新增对 `../` 与 `~/` 路径的检测（绝对路径不查，因为 Windows 上工作区本身就在用户目录下）。
+- **单文件轨迹回放**：加 `--html-out report.html`，把一轮或多轮结果及 `.ndjson` 轨迹写成无需服务器的静态 HTML。页面按结果文件 → 任务 → 尝试 → Agent 轮次折叠展示“思考 → 工具调用 → 返回结果”，Loop Guard 与污染审计命中的事件会高亮。
 
 新增测试见 `tests/test_eval_analysis.py`。上游项目：https://github.com/4sa1ary9/CabbageCode
 
@@ -99,6 +115,7 @@ uv run pytest -q
 
 ```powershell
 uv run python -m cabbagecode.eval_analysis --results runs/a.jsonl --traj runs/ --format md
+uv run python -m cabbagecode.eval_analysis --results runs/a.jsonl runs/b.jsonl --traj runs/ --html-out runs/report.html
 ```
 
 ```markdown

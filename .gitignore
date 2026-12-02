@@ -2,6 +2,10 @@ config.yaml
 __pycache__/
 *.pyc
 .venv/
+.pytest_cache/
+.pytest-tmp*/
+.test-tmp/
+.uv-cache/
 *.egg-info/
 dist/
 build/

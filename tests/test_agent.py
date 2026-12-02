@@ -291,7 +291,9 @@ async def test_unknown_tool_returns_error_result():
     c = _collect(events)
     assert len(c["error"]) == 0
     assert len(c["tool_result"]) == 3
-    assert all(tr.is_error and "unknown tool" in tr.output for tr in c["tool_result"])
+    assert all(tr.is_error for tr in c["tool_result"])
+    assert sum("unknown tool" in tr.output for tr in c["tool_result"]) == 2
+    assert "Loop guard blocked" in c["tool_result"][-1].output
     assert len(c["loop"]) == 1
 
 @pytest.mark.asyncio

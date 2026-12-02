@@ -236,13 +236,50 @@ def validate_sandbox(raw_sb: dict | None) -> dict:
     return result
 
 
+def validate_budget(raw_budget: dict | None) -> dict:
+    """Validate non-interactive token/cost limits and token prices."""
+    defaults = {"max_tokens": 0, "max_cost": 0.0, "prices": {}}
+    if raw_budget is None:
+        return defaults
+    if not isinstance(raw_budget, dict):
+        raise ConfigError("'budget' must be a mapping")
+
+    max_tokens = raw_budget.get("max_tokens", 0)
+    if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 0:
+        raise ConfigError("'budget.max_tokens' must be a non-negative integer")
+    max_cost = raw_budget.get("max_cost", 0.0)
+    if (
+        not isinstance(max_cost, (int, float))
+        or isinstance(max_cost, bool)
+        or max_cost < 0
+    ):
+        raise ConfigError("'budget.max_cost' must be a non-negative number")
+
+    raw_prices = raw_budget.get("prices", {})
+    if not isinstance(raw_prices, dict):
+        raise ConfigError("'budget.prices' must be a mapping")
+    aliases = {"input": "input_tokens", "output": "output_tokens"}
+    allowed = {"input_tokens", "output_tokens", "cache_read", "cache_creation"}
+    prices: dict[str, float] = {}
+    for raw_key, value in raw_prices.items():
+        key = aliases.get(raw_key, raw_key)
+        if key not in allowed:
+            raise ConfigError(f"unknown budget price key: {raw_key}")
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+            raise ConfigError(f"'budget.prices.{raw_key}' must be a non-negative number")
+        prices[key] = float(value)
+    if max_cost > 0 and not any(prices.values()):
+        raise ConfigError("'budget.max_cost' requires at least one positive token price")
+    return {"max_tokens": max_tokens, "max_cost": float(max_cost), "prices": prices}
+
+
 def validate_config_structure(raw: object) -> dict:
     """校验的主入口。校验解析后的原始配置，返回清洗后的字典。
 
     返回的字典包含以下键：
         providers、permission_mode、mcp_servers、hooks、
         enable_fork、enable_verification_agent、worktree、
-        teammate_mode、enable_coordinator_mode、sandbox
+        teammate_mode、enable_coordinator_mode、sandbox、budget
     """
     if not isinstance(raw, dict) or "providers" not in raw:
         raise ConfigError("Config must contain a 'providers' list")
@@ -262,4 +299,5 @@ def validate_config_structure(raw: object) -> dict:
             raw.get("enable_coordinator_mode", False), "enable_coordinator_mode"
         ),
         "sandbox": validate_sandbox(raw.get("sandbox")),
+        "budget": validate_budget(raw.get("budget")),
     }

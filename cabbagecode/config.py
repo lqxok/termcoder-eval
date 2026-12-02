@@ -133,6 +133,14 @@ class SandboxAppConfig:
 
 
 @dataclass
+class BudgetConfig:
+    """Session limits for non-interactive runs; prices are USD / 1M tokens."""
+    max_tokens: int = 0
+    max_cost: float = 0.0
+    prices: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass
 class AppConfig:
     providers: list[ProviderConfig]
     permission_mode: str = "default"
@@ -144,6 +152,7 @@ class AppConfig:
     teammate_mode: str = ""
     enable_coordinator_mode: bool = False
     sandbox: SandboxAppConfig = field(default_factory=SandboxAppConfig)
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
 
 
 def _load_single_file(path: Path) -> AppConfig:
@@ -193,6 +202,12 @@ def _load_single_file(path: Path) -> AppConfig:
         auto_allow=sb["auto_allow"],
         network_enabled=sb["network_enabled"],
     )
+    budget = validated["budget"]
+    budget_cfg = BudgetConfig(
+        max_tokens=budget["max_tokens"],
+        max_cost=budget["max_cost"],
+        prices=budget["prices"],
+    )
 
     return AppConfig(
         providers=providers,
@@ -205,6 +220,7 @@ def _load_single_file(path: Path) -> AppConfig:
         teammate_mode=validated["teammate_mode"],
         enable_coordinator_mode=validated["enable_coordinator_mode"],
         sandbox=sandbox_cfg,
+        budget=budget_cfg,
     )
 
 
@@ -240,6 +256,12 @@ def _merge_config(base: AppConfig, override: AppConfig) -> AppConfig:
         base.sandbox.auto_allow = True
     if override.sandbox.network_enabled:
         base.sandbox.network_enabled = True
+    if override.budget.max_tokens > 0:
+        base.budget.max_tokens = override.budget.max_tokens
+    if override.budget.max_cost > 0:
+        base.budget.max_cost = override.budget.max_cost
+    if override.budget.prices:
+        base.budget.prices.update(override.budget.prices)
     return base
 
 
